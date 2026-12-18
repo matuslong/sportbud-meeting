@@ -9,6 +9,10 @@ Google Apps Script utility that generates pub quiz presentations in Google Slide
 3. Choose **Generate Presentation** to create a new Google Slides deck
 4. Optionally use **Refresh Standings Slides** to update leaderboard tables in an existing presentation without regenerating from scratch
 
+Refresh targets the last generated presentation (stored in the hidden `__sportbud_meta` sheet of the standings spreadsheet). If standings slides were deleted, replaced or pasted in from another deck, refresh re-detects them automatically: every slide with one standings table (15+ rows, 4 columns) counts, numbered as rounds 1–4 in slide order. To point refresh at a different presentation, use **Link Presentation for Standings…** and paste its URL.
+
+The generated presentation is created directly in the same Google Drive folder as the source quiz spreadsheet.
+
 ## Duplicating the quiz sheet
 
 - Duplicate the prepared master Google Sheet with **File → Make a copy**.
@@ -81,7 +85,9 @@ Rounds
 - Refresh first tries to use stored bindings, then self-heals them from standings tokens or from a rendered standings table if needed.
 - This keeps refresh working even after the placeholders on the slide have already been replaced with real values.
 - Current standings mapping expects:
+  - spreadsheet `Výsledky 2026/2027`
   - data sheet `Aktuální kolo`
   - 14 teams maximum
   - round-point columns `1. kolo` to `4. kolo`
   - total-points column `Celkově`
+- Team order and displayed positions are copied from the row order and `No` column in `Aktuální kolo`; the generator does not recalculate or sort the standings.

@@ -6,6 +6,7 @@
 .git/**
 node_modules/**
 scripts/**
+drafts/**
 README.md
 package.json
 package-lock.json

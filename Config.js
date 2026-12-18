@@ -3,6 +3,7 @@ var QUIZ_CONFIG = {
   MENU_NAME: 'Quiz Tools',
   MENU_ACTION_GENERATE: 'Generate Presentation',
   MENU_ACTION_REFRESH_STANDINGS: 'Refresh Standings Slides',
+  MENU_ACTION_LINK_PRESENTATION: 'Link Presentation for Standings…',
   TEMPLATE_PRESENTATION_ID: '1oua7aM9tNjeBNYenfJTeXLgCkZEXLQBNoNp-fT5p_Q8',
   BASE_SHEET_NAME: 'Základní část',
   SHEET_COLUMNS: {
@@ -33,7 +34,7 @@ var QUIZ_CONFIG = {
     ANSWER_TEXT: '{{ANSWER_TEXT}}'
   },
   STANDINGS: {
-    SPREADSHEET_ID: '1GittrOX9iyJLoTlSG79l9eO1LGRacrFqBiRUnrd2QH8',
+    SPREADSHEET_ID: '1p3TCFaIuT9XhpukXqGTrAnGbvLQ544bX9QcizbQeYXQ',
     SHEET_NAME: 'Aktuální kolo',
     FIRST_DATA_ROW: 2,
     MAX_TEAMS: 14,
@@ -57,6 +58,7 @@ var QUIZ_CONFIG = {
     TOPIC_COUNT: 6,
     QUESTIONS_PER_TOPIC: 5,
     BACK_LINK_TEXT: 'Zpátky k výběru',
+    END_LINK_TEXT: 'Na konec',
     BACK_LINK_COLOR: '#FFFFFF',
     TEMPLATE_MARKERS: {
       MENU: '{{RISK_MENU_SLIDE}}',

@@ -8,22 +8,32 @@ var QuizSlidesService = (function () {
       'yyyy-MM-dd HH:mm'
     );
     var templateFile = DriveApp.getFileById(QUIZ_CONFIG.TEMPLATE_PRESENTATION_ID);
+    var targetFolder = getSpreadsheetParentFolder(spreadsheet);
     var presentationFile = templateFile.makeCopy(
-      QUIZ_CONFIG.PROJECT_NAME + ' - ' + parsedQuiz.sourceSheetName + ' - ' + timestamp
+      QUIZ_CONFIG.PROJECT_NAME + ' - ' + parsedQuiz.sourceSheetName + ' - ' + timestamp,
+      targetFolder
     );
     var presentation = SlidesApp.openById(presentationFile.getId());
-    var templateBlocks = findRoundTemplateBlocks(presentation);
+    var templateBlocks = findRoundTemplateBlocks(
+      presentation,
+      parsedQuiz.rounds.length,
+      Boolean(parsedQuiz.beerBonus)
+    );
     var standingsData = getStandingsData();
     var standingsSlideIds;
     var roundBlocks;
 
     validateRoundTemplateCount(parsedQuiz.rounds, templateBlocks);
-    roundBlocks = buildRoundBlocks(parsedQuiz.rounds, templateBlocks, standingsData);
+    roundBlocks = buildRoundBlocks(
+      parsedQuiz.rounds,
+      templateBlocks,
+      standingsData,
+      parsedQuiz.beerBonus
+    );
 
     standingsSlideIds = fillQuizTemplateSlides(presentation, roundBlocks, templateBlocks);
-    fillBeerBonusSection(presentation, parsedQuiz.beerBonus);
+    removeStandaloneBeerBonusTemplateSlides(presentation, parsedQuiz.beerBonus);
     fillRiskSection(presentation, parsedQuiz.risk);
-    movePresentationToSpreadsheetFolder(presentation, spreadsheet);
     storeLastGeneratedPresentationState(presentation, standingsSlideIds);
 
     return {
@@ -38,10 +48,21 @@ var QuizSlidesService = (function () {
     var presentation = SlidesApp.openById(state.presentationId);
     var slideMap = {};
     var stateChanged = false;
+    var rediscovered = false;
 
     presentation.getSlides().forEach(function (slide) {
       slideMap[slide.getObjectId()] = slide;
     });
+
+    // Stored slide IDs go stale when standings slides are deleted, replaced or
+    // pasted in from another deck. Fall back to finding them in the deck itself.
+    if (!state.standingsSlideIds.length || state.standingsSlideIds.some(function (slideState) {
+      return !slideMap[slideState.slideId];
+    })) {
+      state.standingsSlideIds = discoverStandingsSlides(presentation);
+      stateChanged = true;
+      rediscovered = true;
+    }
 
     state.standingsSlideIds.forEach(function (slideState) {
       var slide = slideMap[slideState.slideId];
@@ -95,6 +116,78 @@ var QuizSlidesService = (function () {
     if (stateChanged) {
       storeLastGeneratedPresentationState(presentation, state.standingsSlideIds);
     }
+
+    return {
+      presentation: presentation,
+      slideCount: state.standingsSlideIds.length,
+      rediscovered: rediscovered
+    };
+  }
+
+  function linkStandingsPresentation(presentationUrlOrId) {
+    var presentationId = extractPresentationId(presentationUrlOrId);
+    var presentation;
+    var standingsSlideIds;
+
+    if (!presentationId) {
+      throw new Error('Could not read a presentation ID from "' + presentationUrlOrId + '".');
+    }
+
+    presentation = SlidesApp.openById(presentationId);
+    standingsSlideIds = discoverStandingsSlides(presentation);
+    storeLastGeneratedPresentationState(presentation, standingsSlideIds);
+
+    return {
+      presentation: presentation,
+      slideCount: standingsSlideIds.length
+    };
+  }
+
+  function extractPresentationId(value) {
+    var text = String(value || '').trim();
+    var match = text.match(/\/d\/([a-zA-Z0-9_-]+)/);
+
+    if (match) {
+      return match[1];
+    }
+
+    return /^[a-zA-Z0-9_-]{20,}$/.test(text) ? text : '';
+  }
+
+  // Finds standings slides by content (one standings table, or standings tokens)
+  // and numbers them by round in slide order.
+  function discoverStandingsSlides(presentation) {
+    var maxRounds = QUIZ_CONFIG.STANDINGS.ROUND_MARKERS.length;
+    var found = [];
+
+    presentation.getSlides().forEach(function (slide, index) {
+      if (getStandingsTablesOnSlide(slide).length === 1 || hasStandingsTokens(slide)) {
+        found.push({ slideId: slide.getObjectId(), position: index + 1 });
+      }
+    });
+
+    if (!found.length) {
+      throw new Error(
+        'No standings slides found in the presentation. A standings slide needs one table with at least ' +
+        (QUIZ_CONFIG.STANDINGS.MAX_TEAMS + 1) + ' rows and 4 columns.'
+      );
+    }
+
+    if (found.length > maxRounds) {
+      throw new Error(
+        'Found ' + found.length + ' standings slides (slides ' +
+        found.map(function (item) { return item.position; }).join(', ') +
+        '), but at most ' + maxRounds + ' are expected.'
+      );
+    }
+
+    return found.map(function (item, index) {
+      return {
+        slideId: item.slideId,
+        roundNumber: index + 1,
+        bindings: null
+      };
+    });
   }
 
   function validateTemplateConfig() {
@@ -113,10 +206,12 @@ var QuizSlidesService = (function () {
     }
   }
 
-  function buildRoundBlocks(rounds, templateBlocks, standingsData) {
+  function buildRoundBlocks(rounds, templateBlocks, standingsData, beerBonus) {
     return rounds.map(function (round, index) {
       var slides = [];
       var templateBlock = templateBlocks[index];
+      var beerBonusItem = index === rounds.length - 1 && beerBonus ?
+        createBeerBonusRoundItem(beerBonus) : null;
 
       round.topics.forEach(function (topic) {
         slides.push({
@@ -127,6 +222,7 @@ var QuizSlidesService = (function () {
         topic.questions.forEach(function (question) {
           slides.push({
             type: 'question',
+            requiredTokens: requiredQuestionTokens(question),
             replacements: createQuestionReplacements(
               round,
               {
@@ -144,12 +240,25 @@ var QuizSlidesService = (function () {
 
       slides.push({
         type: 'question',
+        requiredTokens: requiredQuestionTokens(round.bonusQuestion),
         replacements: createQuestionReplacements(
           round,
           round.bonusQuestion,
           getQuestionNumber(round, round.bonusQuestion)
         )
       });
+
+      if (beerBonusItem) {
+        slides.push({
+          type: 'question',
+          requiredTokens: requiredQuestionTokens(beerBonusItem),
+          replacements: createQuestionReplacements(
+            round,
+            beerBonusItem,
+            getQuestionNumber(round, beerBonusItem)
+          )
+        });
+      }
 
       templateBlock.staticSlots.forEach(function (slot) {
         if (slot.type === 'standings') {
@@ -166,6 +275,7 @@ var QuizSlidesService = (function () {
       round.questions.forEach(function (item) {
         slides.push({
           type: 'answer',
+          requiredTokens: requiredAnswerTokens(item),
           replacements: createAnswerReplacements(
             round,
             item,
@@ -176,12 +286,25 @@ var QuizSlidesService = (function () {
 
       slides.push({
         type: 'answer',
+        requiredTokens: requiredAnswerTokens(round.bonusQuestion),
         replacements: createAnswerReplacements(
           round,
           round.bonusQuestion,
           getQuestionNumber(round, round.bonusQuestion)
         )
       });
+
+      if (beerBonusItem) {
+        slides.push({
+          type: 'answer',
+          requiredTokens: requiredAnswerTokens(beerBonusItem),
+          replacements: createAnswerReplacements(
+            round,
+            beerBonusItem,
+            getQuestionNumber(round, beerBonusItem)
+          )
+        });
+      }
 
       templateBlock.trailingSlots.forEach(function (slot) {
         if (slot.type === 'standings') {
@@ -218,8 +341,71 @@ var QuizSlidesService = (function () {
     if (item.type === 'bonus') {
       return round.questions.length + 1;
     }
+    if (item.type === 'beerBonus') {
+      return round.questions.length + QUIZ_CONFIG.RULES.BONUS_PER_ROUND + 1;
+    }
 
     return item.order;
+  }
+
+  function getQuestionNumberLabel(item, indexInRound) {
+    if (item.type === 'bonus' || item.type === 'beerBonus') {
+      return 'Bonusový bod';
+    }
+
+    return String(indexInRound);
+  }
+
+  function getQuestionLabel(item, indexInRound) {
+    if (item.type === 'bonus') {
+      return 'Bonus otazka';
+    }
+    if (item.type === 'beerBonus') {
+      return 'Pivný set';
+    }
+
+    return 'Otazka ' + indexInRound;
+  }
+
+  function getAnswerLabel(item, indexInRound) {
+    if (item.type === 'bonus') {
+      return 'Bonus - odpoved';
+    }
+    if (item.type === 'beerBonus') {
+      return 'Pivný set - odpoved';
+    }
+
+    return 'Odpoved ' + indexInRound;
+  }
+
+  function createBeerBonusRoundItem(beerBonus) {
+    return {
+      type: 'beerBonus',
+      topicTitle: beerBonus.topicTitle,
+      question: beerBonus.question,
+      answer: beerBonus.answer,
+      order: beerBonus.order
+    };
+  }
+
+  function requiredQuestionTokens(item) {
+    var tokens = QUIZ_CONFIG.TEMPLATE_TOKENS;
+
+    if (item.type === 'bonus' || item.type === 'beerBonus') {
+      return [tokens.QUESTION_TEXT];
+    }
+
+    return [tokens.QUESTION_NUMBER, tokens.QUESTION_TEXT];
+  }
+
+  function requiredAnswerTokens(item) {
+    var tokens = QUIZ_CONFIG.TEMPLATE_TOKENS;
+
+    if (item.type === 'bonus' || item.type === 'beerBonus') {
+      return [tokens.QUESTION_TEXT, tokens.ANSWER_TEXT];
+    }
+
+    return [tokens.QUESTION_NUMBER, tokens.ANSWER_TEXT];
   }
 
   function createTopicReplacements(round, topic) {
@@ -236,8 +422,8 @@ var QuizSlidesService = (function () {
   function createQuestionReplacements(round, item, indexInRound) {
     return createBaseReplacements(round, {
       topicTitle: item.topicTitle,
-      questionNumber: String(indexInRound),
-      questionLabel: item.type === 'bonus' ? 'Bonus otazka' : 'Otazka ' + indexInRound,
+      questionNumber: getQuestionNumberLabel(item, indexInRound),
+      questionLabel: getQuestionLabel(item, indexInRound),
       questionText: item.question,
       answerLabel: '',
       answerText: ''
@@ -247,10 +433,10 @@ var QuizSlidesService = (function () {
   function createAnswerReplacements(round, item, indexInRound) {
     return createBaseReplacements(round, {
       topicTitle: item.topicTitle,
-      questionNumber: String(indexInRound),
-      questionLabel: item.type === 'bonus' ? 'Bonus otazka' : 'Otazka ' + indexInRound,
+      questionNumber: getQuestionNumberLabel(item, indexInRound),
+      questionLabel: getQuestionLabel(item, indexInRound),
       questionText: item.question,
-      answerLabel: item.type === 'bonus' ? 'Bonus - odpoved' : 'Odpoved ' + indexInRound,
+      answerLabel: getAnswerLabel(item, indexInRound),
       answerText: item.answer
     });
   }
@@ -302,7 +488,7 @@ var QuizSlidesService = (function () {
             roundNumber,
             getSlidePosition(presentation, duplicatedSlide)
           );
-          clearMarker(duplicatedSlide, markerForType(renderItem.type));
+          clearMarkersForType(duplicatedSlide, renderItem.type);
           standingsSlides.push({
             slideId: duplicatedSlide.getObjectId(),
             roundNumber: roundNumber,
@@ -313,9 +499,10 @@ var QuizSlidesService = (function () {
             duplicatedSlide,
             renderItem.replacements,
             renderItem.type,
-            getSlidePosition(presentation, duplicatedSlide)
+            getSlidePosition(presentation, duplicatedSlide),
+            renderItem.requiredTokens
           );
-          clearMarker(duplicatedSlide, markerForType(renderItem.type));
+          clearMarkersForType(duplicatedSlide, renderItem.type);
         }
 
         insertedSlides.push(duplicatedSlide);
@@ -331,7 +518,7 @@ var QuizSlidesService = (function () {
     var template = findRiskTemplate(presentation, riskData);
     var flatQuestions = flattenRiskQuestions(riskData.categories);
 
-    setRiskNavigationLinks(template.menuSlide, template.pairs);
+    setRiskNavigationLinks(template.menuSlide, template.pairs, template.endSlide);
     replaceRiskMenuTokens(template.menuSlide, riskData.categories);
     clearRiskMarker(template.menuSlide, QUIZ_CONFIG.RISK.TEMPLATE_MARKERS.MENU);
 
@@ -369,6 +556,7 @@ var QuizSlidesService = (function () {
     replaceTokensOnSlide(
       template.questionSlide,
       [
+        { token: QUIZ_CONFIG.TEMPLATE_TOKENS.QUESTION_NUMBER, value: 'Bonusový bod' },
         { token: QUIZ_CONFIG.TEMPLATE_TOKENS.QUESTION_TEXT, value: beerBonus.question }
       ],
       'question',
@@ -379,6 +567,7 @@ var QuizSlidesService = (function () {
     replaceTokensOnSlide(
       template.answerSlide,
       [
+        { token: QUIZ_CONFIG.TEMPLATE_TOKENS.QUESTION_NUMBER, value: 'Bonusový bod' },
         { token: QUIZ_CONFIG.TEMPLATE_TOKENS.QUESTION_TEXT, value: beerBonus.question },
         { token: QUIZ_CONFIG.TEMPLATE_TOKENS.ANSWER_TEXT, value: beerBonus.answer }
       ],
@@ -388,7 +577,23 @@ var QuizSlidesService = (function () {
     clearMarker(template.answerSlide, QUIZ_CONFIG.TEMPLATE_MARKERS.BEER_BONUS_ANSWER);
   }
 
-  function findRoundTemplateBlocks(presentation) {
+  function removeStandaloneBeerBonusTemplateSlides(presentation, beerBonus) {
+    if (!beerBonus) {
+      return;
+    }
+
+    findSlidesByMarkers(
+      presentation,
+      [
+        QUIZ_CONFIG.TEMPLATE_MARKERS.BEER_BONUS_QUESTION,
+        QUIZ_CONFIG.TEMPLATE_MARKERS.BEER_BONUS_ANSWER
+      ]
+    ).forEach(function (slide) {
+      slide.remove();
+    });
+  }
+
+  function findRoundTemplateBlocks(presentation, expectedRoundCount, hasBeerBonus) {
     var slides = presentation.getSlides();
     var blocks = [];
     var i;
@@ -408,7 +613,13 @@ var QuizSlidesService = (function () {
         );
       }
 
-      block = parseRoundTemplateBlock(presentation, slides, i, blocks.length + 1);
+      block = parseRoundTemplateBlock(
+        presentation,
+        slides,
+        i,
+        blocks.length + 1,
+        hasBeerBonus && blocks.length + 1 === expectedRoundCount ? 1 : 0
+      );
       blocks.push(block);
       i = block.endIndex;
     }
@@ -422,9 +633,9 @@ var QuizSlidesService = (function () {
     return blocks;
   }
 
-  function parseRoundTemplateBlock(presentation, slides, startIndex, blockNumber) {
-    var questionSlots = buildQuestionTemplateSlotSequence();
-    var answerSlots = buildAnswerTemplateSlotSequence();
+  function parseRoundTemplateBlock(presentation, slides, startIndex, blockNumber, extraQuestionCount) {
+    var questionSlots = buildQuestionTemplateSlotSequence(extraQuestionCount);
+    var answerSlots = buildAnswerTemplateSlotSequence(extraQuestionCount);
     var slots = [];
     var staticSlots = [];
     var trailingSlots = [];
@@ -443,7 +654,7 @@ var QuizSlidesService = (function () {
         );
       }
 
-      questionSlideType = detectQuizSlideType(presentation, questionSlide, cursor + 1);
+      questionSlideType = detectRoundTemplateSlideType(presentation, questionSlide, cursor + 1);
 
       if (questionSlideType !== expectedType) {
         throw new Error(
@@ -462,7 +673,7 @@ var QuizSlidesService = (function () {
 
     while (cursor < slides.length) {
       var staticSlide = slides[cursor];
-      var staticSlideType = detectQuizSlideType(presentation, staticSlide, cursor + 1);
+      var staticSlideType = detectRoundTemplateSlideType(presentation, staticSlide, cursor + 1);
 
       if (staticSlideType === 'answer') {
         break;
@@ -505,7 +716,7 @@ var QuizSlidesService = (function () {
         );
       }
 
-      answerType = detectQuizSlideType(presentation, answerSlide, cursor + 1);
+      answerType = detectRoundTemplateSlideType(presentation, answerSlide, cursor + 1);
 
       if (answerType !== 'answer') {
         throw new Error(
@@ -524,7 +735,7 @@ var QuizSlidesService = (function () {
 
     while (cursor < slides.length) {
       var trailingSlide = slides[cursor];
-      var trailingSlideType = detectQuizSlideType(presentation, trailingSlide, cursor + 1);
+      var trailingSlideType = detectRoundTemplateSlideType(presentation, trailingSlide, cursor + 1);
 
       if (trailingSlideType !== 'standings') {
         break;
@@ -609,7 +820,8 @@ var QuizSlidesService = (function () {
 
     return {
       menuSlide: slides[menuIndex],
-      pairs: pairs
+      pairs: pairs,
+      endSlide: slides[cursor] || null
     };
   }
 
@@ -1300,6 +1512,7 @@ var QuizSlidesService = (function () {
 
   function createRiskAnswerReplacements(item) {
     return [
+      { token: QUIZ_CONFIG.RISK.TEMPLATE_TOKENS.TOPIC_TITLE, value: item.topicTitle },
       { token: QUIZ_CONFIG.RISK.TEMPLATE_TOKENS.POINTS_LABEL, value: formatPointsLabel(item.points) },
       { token: QUIZ_CONFIG.RISK.TEMPLATE_TOKENS.QUESTION_TEXT, value: item.question },
       { token: QUIZ_CONFIG.RISK.TEMPLATE_TOKENS.ANSWER_TEXT, value: item.answer }
@@ -1343,10 +1556,10 @@ var QuizSlidesService = (function () {
       return [tokens.TOPIC_TITLE, tokens.POINTS_LABEL, tokens.QUESTION_TEXT];
     }
 
-    return [tokens.POINTS_LABEL, tokens.QUESTION_TEXT, tokens.ANSWER_TEXT];
+    return [tokens.TOPIC_TITLE, tokens.POINTS_LABEL, tokens.QUESTION_TEXT, tokens.ANSWER_TEXT];
   }
 
-  function setRiskNavigationLinks(menuSlide, pairs) {
+  function setRiskNavigationLinks(menuSlide, pairs, endSlide) {
     pairs.forEach(function (pair, index) {
       var categoryIndex = Math.floor(index / QUIZ_CONFIG.RISK.QUESTIONS_PER_TOPIC) + 1;
       var questionIndex = (index % QUIZ_CONFIG.RISK.QUESTIONS_PER_TOPIC) + 1;
@@ -1359,9 +1572,18 @@ var QuizSlidesService = (function () {
       setShapeLinksByText(pair.questionSlide, QUIZ_CONFIG.RISK.BACK_LINK_TEXT, menuSlide);
       setShapeLinksByText(pair.answerSlide, QUIZ_CONFIG.RISK.BACK_LINK_TEXT, menuSlide);
     });
+
+    if (endSlide && QUIZ_CONFIG.RISK.END_LINK_TEXT) {
+      setOptionalShapeLinksByText(
+        menuSlide,
+        QUIZ_CONFIG.RISK.END_LINK_TEXT,
+        endSlide,
+        QUIZ_CONFIG.RISK.BACK_LINK_COLOR
+      );
+    }
   }
 
-  function buildQuestionTemplateSlotSequence() {
+  function buildQuestionTemplateSlotSequence(extraQuestionCount) {
     var slots = [];
     var topicCount = QUIZ_CONFIG.RULES.TOPICS_PER_ROUND;
     var questionsPerTopic = QUIZ_CONFIG.RULES.QUESTIONS_PER_TOPIC;
@@ -1369,6 +1591,9 @@ var QuizSlidesService = (function () {
     var topicIndex;
     var questionIndex;
     var bonusIndex;
+    var extraIndex;
+
+    extraQuestionCount = extraQuestionCount || 0;
 
     for (topicIndex = 0; topicIndex < topicCount; topicIndex += 1) {
       slots.push({ type: 'topic' });
@@ -1382,15 +1607,19 @@ var QuizSlidesService = (function () {
       slots.push({ type: 'question' });
     }
 
+    for (extraIndex = 0; extraIndex < extraQuestionCount; extraIndex += 1) {
+      slots.push({ type: 'question' });
+    }
+
     return slots;
   }
 
-  function buildAnswerTemplateSlotSequence() {
+  function buildAnswerTemplateSlotSequence(extraQuestionCount) {
     var slots = [];
     var topicCount = QUIZ_CONFIG.RULES.TOPICS_PER_ROUND;
     var questionsPerTopic = QUIZ_CONFIG.RULES.QUESTIONS_PER_TOPIC;
     var bonusCount = QUIZ_CONFIG.RULES.BONUS_PER_ROUND;
-    var totalAnswerSlides = (topicCount * questionsPerTopic) + bonusCount;
+    var totalAnswerSlides = (topicCount * questionsPerTopic) + bonusCount + (extraQuestionCount || 0);
     var answerIndex;
 
     for (answerIndex = 0; answerIndex < totalAnswerSlides; answerIndex += 1) {
@@ -1409,6 +1638,22 @@ var QuizSlidesService = (function () {
         { type: 'topic', marker: QUIZ_CONFIG.TEMPLATE_MARKERS.TOPIC },
         { type: 'question', marker: QUIZ_CONFIG.TEMPLATE_MARKERS.QUESTION },
         { type: 'answer', marker: QUIZ_CONFIG.TEMPLATE_MARKERS.ANSWER },
+        { type: 'standings', marker: QUIZ_CONFIG.TEMPLATE_MARKERS.ROUND_STANDINGS }
+      ]
+    );
+  }
+
+  function detectRoundTemplateSlideType(presentation, slide, fallbackSlideIndex) {
+    return detectMarkerType(
+      presentation,
+      slide,
+      fallbackSlideIndex,
+      [
+        { type: 'topic', marker: QUIZ_CONFIG.TEMPLATE_MARKERS.TOPIC },
+        { type: 'question', marker: QUIZ_CONFIG.TEMPLATE_MARKERS.QUESTION },
+        { type: 'question', marker: QUIZ_CONFIG.TEMPLATE_MARKERS.BEER_BONUS_QUESTION },
+        { type: 'answer', marker: QUIZ_CONFIG.TEMPLATE_MARKERS.ANSWER },
+        { type: 'answer', marker: QUIZ_CONFIG.TEMPLATE_MARKERS.BEER_BONUS_ANSWER },
         { type: 'standings', marker: QUIZ_CONFIG.TEMPLATE_MARKERS.ROUND_STANDINGS }
       ]
     );
@@ -1500,10 +1745,10 @@ var QuizSlidesService = (function () {
     }
   }
 
-  function replaceTokensOnSlide(slide, replacements, slideType, slideIndex) {
+  function replaceTokensOnSlide(slide, replacements, slideType, slideIndex, requiredTokens) {
     var pageText = getPageText(slide);
 
-    requiredTokensForType(slideType).forEach(function (token) {
+    (requiredTokens || requiredTokensForType(slideType)).forEach(function (token) {
       if (pageText.indexOf(token) === -1) {
         throw new Error(
           'Missing template token "' + token + '" on slide ' + slideIndex + '.'
@@ -1532,21 +1777,37 @@ var QuizSlidesService = (function () {
     slide.replaceAllText(marker, '');
   }
 
+  function clearMarkersForType(slide, type) {
+    markersForType(type).forEach(function (marker) {
+      clearMarker(slide, marker);
+    });
+  }
+
   function clearRiskMarker(slide, marker) {
     slide.replaceAllText(marker, '');
   }
 
   function markerForType(type) {
+    return markersForType(type)[0];
+  }
+
+  function markersForType(type) {
     if (type === 'topic') {
-      return QUIZ_CONFIG.TEMPLATE_MARKERS.TOPIC;
+      return [QUIZ_CONFIG.TEMPLATE_MARKERS.TOPIC];
     }
     if (type === 'question') {
-      return QUIZ_CONFIG.TEMPLATE_MARKERS.QUESTION;
+      return [
+        QUIZ_CONFIG.TEMPLATE_MARKERS.QUESTION,
+        QUIZ_CONFIG.TEMPLATE_MARKERS.BEER_BONUS_QUESTION
+      ];
     }
     if (type === 'standings') {
-      return QUIZ_CONFIG.TEMPLATE_MARKERS.ROUND_STANDINGS;
+      return [QUIZ_CONFIG.TEMPLATE_MARKERS.ROUND_STANDINGS];
     }
-    return QUIZ_CONFIG.TEMPLATE_MARKERS.ANSWER;
+    return [
+      QUIZ_CONFIG.TEMPLATE_MARKERS.ANSWER,
+      QUIZ_CONFIG.TEMPLATE_MARKERS.BEER_BONUS_ANSWER
+    ];
   }
 
   function getSlidePosition(presentation, slide) {
@@ -1575,6 +1836,25 @@ var QuizSlidesService = (function () {
     return -1;
   }
 
+  function findSlidesByMarkers(presentation, markers) {
+    var seen = {};
+    var matchedSlides = [];
+
+    presentation.getSlides().forEach(function (slide) {
+      var pageText = getPageText(slide);
+      var objectId = slide.getObjectId();
+
+      markers.forEach(function (marker) {
+        if (!seen[objectId] && pageText.indexOf(marker) !== -1) {
+          seen[objectId] = true;
+          matchedSlides.push(slide);
+        }
+      });
+    });
+
+    return matchedSlides;
+  }
+
   function replaceTextInMatchingShape(slide, searchText, replacement) {
     var shapes = findShapesContainingText(slide, searchText);
 
@@ -1598,7 +1878,7 @@ var QuizSlidesService = (function () {
       );
     }
 
-    shapes[0].getText().getTextStyle().setLinkSlide(targetSlide);
+    setShapeLink(shapes[0], targetSlide);
   }
 
   function setShapeLinksByText(slide, searchText, targetSlide) {
@@ -1611,11 +1891,27 @@ var QuizSlidesService = (function () {
     }
 
     shapes.forEach(function (shape) {
-      shape.getText().getTextStyle().setLinkSlide(targetSlide);
+      setShapeLink(shape, targetSlide);
       shape.getText().getTextStyle()
         .setForegroundColor(QUIZ_CONFIG.RISK.BACK_LINK_COLOR)
         .setUnderline(false);
     });
+  }
+
+  function setOptionalShapeLinksByText(slide, searchText, targetSlide, color) {
+    var shapes = findShapesContainingText(slide, searchText);
+
+    shapes.forEach(function (shape) {
+      setShapeLink(shape, targetSlide);
+      if (color) {
+        shape.getText().getTextStyle().setForegroundColor(color);
+      }
+      shape.getText().getTextStyle().setUnderline(false);
+    });
+  }
+
+  function setShapeLink(shape, targetSlide) {
+    shape.setLinkSlide(targetSlide);
   }
 
   function findShapesContainingText(slide, searchText) {
@@ -1731,10 +2027,6 @@ var QuizSlidesService = (function () {
       throw new Error('No generated presentation is stored for standings refresh yet.');
     }
 
-    if (!standingsSlideIds.length) {
-      throw new Error('No stored standings slide IDs were found for refresh.');
-    }
-
     return {
       presentationId: presentationId,
       standingsSlideIds: standingsSlideIds
@@ -1827,24 +2119,22 @@ var QuizSlidesService = (function () {
     return -1;
   }
 
-  function movePresentationToSpreadsheetFolder(presentation, spreadsheet) {
-    try {
-      var presentationFile = DriveApp.getFileById(presentation.getId());
-      var spreadsheetFile = DriveApp.getFileById(spreadsheet.getId());
-      var parents = spreadsheetFile.getParents();
+  function getSpreadsheetParentFolder(spreadsheet) {
+    var spreadsheetFile = DriveApp.getFileById(spreadsheet.getId());
+    var parents = spreadsheetFile.getParents();
 
-      if (parents.hasNext()) {
-        var parentFolder = parents.next();
-        parentFolder.addFile(presentationFile);
-        DriveApp.getRootFolder().removeFile(presentationFile);
-      }
-    } catch (error) {
-      Logger.log('Could not move presentation file to spreadsheet folder: ' + error.message);
+    if (!parents.hasNext()) {
+      throw new Error(
+        'Could not determine the Drive folder containing the source spreadsheet.'
+      );
     }
+
+    return parents.next();
   }
 
   return {
     createPresentation: createPresentation,
-    refreshStandingsSlides: refreshStandingsSlides
+    refreshStandingsSlides: refreshStandingsSlides,
+    linkStandingsPresentation: linkStandingsPresentation
   };
 })();

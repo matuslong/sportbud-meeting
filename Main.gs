@@ -3,6 +3,7 @@ function onOpen() {
     .createMenu(QUIZ_CONFIG.MENU_NAME)
     .addItem(QUIZ_CONFIG.MENU_ACTION_GENERATE, 'generateQuizPresentation')
     .addItem(QUIZ_CONFIG.MENU_ACTION_REFRESH_STANDINGS, 'refreshStandingsSlides')
+    .addItem(QUIZ_CONFIG.MENU_ACTION_LINK_PRESENTATION, 'linkStandingsPresentation')
     .addToUi();
 }
 
@@ -35,9 +36,43 @@ function generateQuizPresentation() {
 
 function refreshStandingsSlides() {
   try {
-    QuizSlidesService.refreshStandingsSlides();
+    var result = QuizSlidesService.refreshStandingsSlides();
+
+    SpreadsheetApp.getActiveSpreadsheet().toast(
+      'Updated ' + result.slideCount + ' standings slide(s)' +
+        (result.rediscovered ? ' (slides were re-detected in the presentation)' : '') + '.',
+      'Standings refreshed',
+      8
+    );
   } catch (error) {
     SpreadsheetApp.getUi().alert('Standings refresh failed:\n' + error.message);
+    throw error;
+  }
+}
+
+function linkStandingsPresentation() {
+  var ui = SpreadsheetApp.getUi();
+  var response = ui.prompt(
+    QUIZ_CONFIG.MENU_ACTION_LINK_PRESENTATION,
+    'Paste the URL of the presentation whose standings slides should be refreshed:',
+    ui.ButtonSet.OK_CANCEL
+  );
+
+  if (response.getSelectedButton() !== ui.Button.OK) {
+    return;
+  }
+
+  try {
+    var result = QuizSlidesService.linkStandingsPresentation(response.getResponseText());
+
+    ui.alert(
+      'Presentation linked.\n' +
+      'Standings slides found: ' + result.slideCount + '\n\n' +
+      result.presentation.getUrl() + '\n\n' +
+      'Now run ' + QUIZ_CONFIG.MENU_ACTION_REFRESH_STANDINGS + '.'
+    );
+  } catch (error) {
+    ui.alert('Linking failed:\n' + error.message);
     throw error;
   }
 }
